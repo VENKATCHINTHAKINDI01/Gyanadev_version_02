@@ -186,13 +186,18 @@ class ShlokaChunker:
     ) -> list[tuple[int, str]]:
         """
         Extract (verse_number, verse_text) pairs.
-        Handles both labeled [BG.2.47] format and plain numbered "47. text" format.
+        Handles both labeled [BG.2.47] format and plain numbered "47. text" format,
+        falling back to paragraph/line structures.
         """
+        # Baseline paragraphs for density comparison
+        raw_paras = [p.strip() for p in re.split(r"\n{2,}", text) if len(p.strip()) > 30]
+        raw_paras = [p for p in raw_paras if not re.match(r"^(BHAGAVAD|MAHABHARATA|RAMAYANA|===)", p)]
+        
         verses: list[tuple[int, str]] = []
 
         # Strategy 1: labeled verses from prepare_data.py
         labeled_matches = VERSE_LABEL_RE.findall(text)
-        if labeled_matches:
+        if len(labeled_matches) > max(3, len(raw_paras) * 0.2):
             for _book_code, _sec, vnum_str, vtext in labeled_matches:
                 vnum  = int(vnum_str)
                 vtext = vtext.strip()
@@ -203,7 +208,7 @@ class ShlokaChunker:
 
         # Strategy 2: plain "N. text" numbered lines
         plain = re.findall(r"^(\d+)\.\s+(.+?)$", text, re.MULTILINE)
-        if len(plain) >= 3:
+        if len(plain) > max(3, len(raw_paras) * 0.2):
             for vnum_str, vtext in plain:
                 vtext = vtext.strip()
                 if vtext and len(vtext) > 15:
@@ -211,11 +216,17 @@ class ShlokaChunker:
             if verses:
                 return verses
 
-        # Strategy 3: paragraph-based fallback (non-empty paragraphs)
-        paras = [p.strip() for p in re.split(r"\n{2,}", text) if len(p.strip()) > 30]
-        # Skip header lines
-        paras = [p for p in paras if not re.match(r"^(BHAGAVAD|MAHABHARATA|RAMAYANA|===)", p)]
-        return [(i + 1, p) for i, p in enumerate(paras)]
+        # Strategy 3: paragraph-based fallback
+        final_pieces = []
+        for p in raw_paras:
+            if len(p) > 1500:
+                # Split monolithic blocks (like TOC or massive prose) by lines
+                subs = [s.strip() for s in p.split("\n") if len(s.strip()) > 30]
+                final_pieces.extend(subs)
+            else:
+                final_pieces.append(p)
+                
+        return [(i + 1, p) for i, p in enumerate(final_pieces)]
 
     def _build_chunk(
         self,

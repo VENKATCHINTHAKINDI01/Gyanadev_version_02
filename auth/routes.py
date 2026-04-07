@@ -20,7 +20,7 @@ from db.mongo_store import AsyncMongoStore
 from db.schemas import new_student_doc
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+router = APIRouter(prefix="/auth", tags=["auth"])
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
 _mongo: AsyncMongoStore | None = None

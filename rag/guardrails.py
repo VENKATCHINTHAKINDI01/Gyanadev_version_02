@@ -88,6 +88,9 @@ class Guardrails:
 
     def is_in_scope(self, query: str) -> bool:
         q = query.lower()
+        # Non-Latin script (Telugu, Hindi, Tamil, etc.) → likely about epics, allow
+        if any(ord(ch) > 0x0900 for ch in q if not ch.isspace()):
+            return True
         # Epic keyword → always in scope
         if any(kw in q for kw in EPIC_KEYWORDS):
             return True
@@ -97,10 +100,8 @@ class Guardrails:
         # Numeric expression → block
         if re.search(r"\d+\s*[+\-*/]\s*\d+", q):
             return False
-        # General question structure → allow (retrieval handles empty results)
-        if any(re.search(p, q) for p in QUESTION_PATTERNS):
-            return True
-        return False
+        # Default: allow — let retrieval handle empty results gracefully
+        return True
 
     def out_of_scope_message(self, language: str = "en") -> str:
         messages = {

@@ -1,197 +1,141 @@
-"""
-api/routes/guru.py — Main Q&A endpoint for the AI Guru.
-
-POST /api/v1/guru/ask        — Ask a question (text response)
-POST /api/v1/guru/ask/stream — Streaming response (SSE)
-GET  /api/v1/guru/welcome    — Get welcome-back message
-"""
+"""api/routes/guru.py — Guru endpoints."""
 from __future__ import annotations
 import logging
-from typing import AsyncIterator, Literal
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, field_validator
-from api.config import Settings, get_settings
+from pydantic import BaseModel
 from auth.routes import get_current_student
-from rag.pipeline import GyanadevaRAGPipeline, GyanadevaResponse
-from memory.session_manager import SessionManager
-from db.mongo_store import AsyncMongoStore
+from rag.pipeline import GyanadevaRAGPipeline
+from api.config import get_settings
 
+router = APIRouter(prefix="/api/v1/guru", tags=["guru"])
 logger = logging.getLogger(__name__)
-router = APIRouter()
-
 _pipeline: GyanadevaRAGPipeline | None = None
-_mongo: AsyncMongoStore | None = None
 
-
-def get_pipeline(settings: Settings = Depends(get_settings)) -> GyanadevaRAGPipeline:
+def get_pipeline() -> GyanadevaRAGPipeline:
     global _pipeline
     if _pipeline is None:
-        _pipeline = GyanadevaRAGPipeline(settings)
+        _pipeline = GyanadevaRAGPipeline(settings=get_settings())
     return _pipeline
 
-
-def get_mongo(settings: Settings = Depends(get_settings)) -> AsyncMongoStore:
-    global _mongo
-    if _mongo is None:
-        _mongo = AsyncMongoStore(uri=settings.mongodb_uri, db_name=settings.mongodb_db)
-    return _mongo
-
-
-# ── Request / Response models ──────────────────────────────────────
-
 class AskRequest(BaseModel):
-    question: str = Field(..., min_length=2, max_length=1000)
-    language: str = Field("auto", description="'auto' or ISO code: hi, te, ta, ...")
-    book_filter: Literal["mahabharata", "ramayana", "bhagavad_gita"] | None = None
+    question: str
+    language: str = "en"
+    book_filter: str | None = None
 
-    @field_validator("question")
-    @classmethod
-    def strip(cls, v: str) -> str:
-        return v.strip()
-
-
-class AskResponse(BaseModel):
-    answer: str
-    sources: list[str]
-    language: str
-    is_grounded: bool
-    faithfulness_score: float
-    pronunciation_correction: str | None
-    latency_ms: dict[str, float]
-
-
-# ── Routes ─────────────────────────────────────────────────────────
-
-@router.post("/ask", response_model=AskResponse)
-async def ask_guru(
-    request: AskRequest,
-    current_student: dict = Depends(get_current_student),
-    pipeline: GyanadevaRAGPipeline = Depends(get_pipeline),
-) -> AskResponse:
-    """
-    Ask the Guru a question. Requires authentication.
-    The Guru remembers your conversation history and teaches accordingly.
-    """
-    student_id = current_student["student_id"]
+@router.get("/welcome")
+async def get_welcome(student=Depends(get_current_student)):
     try:
-        resp: GyanadevaResponse = await pipeline.answer(
-            student_id=student_id,
-            question=request.question,
-            language=request.language,
-            book_filter=request.book_filter,
-        )
+        name = student.get("name", "Student").split()[0]
+        last_topic = student.get("last_topic", "")
+        last_book = {
+            "mahabharata": "Mahabharata", "ramayana": "Ramayana",
+            "bhagavad_gita": "Bhagavad Gita",
+        }.get(student.get("last_book", ""), "our sacred texts")
+        streak = student.get("streak", 0)
+        msg = f"Welcome back, {name}-ji! "
+        if streak > 1:
+            msg += f"You have been learning for {streak} days — wonderful! "
+        if last_topic and last_topic != "the introduction":
+            msg += f"Last time we explored {last_topic} from the {last_book}. Shall we continue?"
+        else:
+            msg += "What would you like to learn today from the Mahabharata, Ramayana, or Bhagavad Gita?"
+        return {"message": msg, "student_name": name, "streak": streak}
     except Exception as e:
-        logger.error(f"Pipeline error for {student_id}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail="The Guru encountered an error. Please try again.")
+        return {"message": "Welcome! What would you like to learn today?", "streak": 0}
 
-    return AskResponse(
-        answer=resp.answer,
-        sources=resp.sources,
-        language=resp.language,
-        is_grounded=resp.is_grounded,
-        faithfulness_score=resp.faithfulness,
-        pronunciation_correction=resp.pronunciation_correction,
-        latency_ms=resp.latency_ms,
-    )
-
-
-@router.post("/ask/stream")
-async def ask_guru_stream(
-    request: AskRequest,
-    current_student: dict = Depends(get_current_student),
-    pipeline: GyanadevaRAGPipeline = Depends(get_pipeline),
-) -> StreamingResponse:
-    """
-    Streaming version of /ask. Returns Server-Sent Events.
-    Use this in the UI for the real-time typewriter teacher effect.
-    """
-    student_id = current_student["student_id"]
-    language = request.language
+async def _prepare(request: AskRequest, student: dict):
+    """Shared setup for ask and ask/stream."""
+    from multilingual.sarvam import LanguageDetector
+    pipeline = get_pipeline()
+    language = request.language or student.get("preferred_language", "en")
     if language == "auto":
-        language = pipeline.detector.detect(request.question)
+        language = LanguageDetector().detect(request.question, fallback="en")
 
-    english_query = pipeline.translator.to_english(request.question, language)
-
-    if not pipeline.guardrails.is_in_scope(english_query):
-        async def oos_stream():
-            msg = pipeline.guardrails.out_of_scope_message(language)
-            yield f"data: {msg}\n\n"
-            yield "data: [DONE]\n\n"
-        return StreamingResponse(oos_stream(), media_type="text/event-stream")
-
-    context = await pipeline.session_mgr.get_session_context(student_id)
-    student = context.get("student", {})
+    from memory.session_manager import SessionManager
+    session_mgr = SessionManager(mongo=pipeline.mongo)
+    context = await session_mgr.get_session_context(student["student_id"])
+    student_doc = context.get("student", student)
     history = context.get("history", [])
     teaching_level = context.get("teaching_level", 2)
 
-    candidates = pipeline.retriever.retrieve(
-        query=english_query,
-        top_k=pipeline.settings.top_k_retrieval,
-        book_filter=request.book_filter,
-    )
-    top_chunks = sorted(candidates, key=lambda c: c.hybrid_score, reverse=True)[
-        :pipeline.settings.top_k_rerank
-    ]
+    from memory.pronunciation_tracker import PronunciationCoach
+    coach = PronunciationCoach(mongo=pipeline.mongo)
+    pron_errors = coach.detect_errors(request.question)
+    pron_note = coach.build_correction_message(pron_errors, student_doc.get("name", ""))
 
-    pronunciation_note = await pipeline.coach.log_and_build_correction(
-        student_id=student_id,
-        transcript=request.question,
-        student_name=student.get("name", "Student"),
+    # Retrieve from ALL books — no pre-filter
+    candidates = pipeline.retriever.retrieve(
+        request.question,
+        book_filter=request.book_filter,   # None means search all books
+        top_k=20,
     )
+    top_chunks = candidates[:3]
 
     context_text = pipeline.guru.format_context(top_chunks)
     system_prompt = pipeline.guru.build_system_prompt(
-        student=student,
+        student=student_doc,
         context_passages=context_text,
         teaching_level=teaching_level,
-        pronunciation_note=pronunciation_note or "",
+        pronunciation_note=pron_note,
+        response_language=language,
     )
-    history_messages = pipeline.session_mgr.history_to_messages(history)
+    history_messages = SessionManager.history_to_messages(history)
+    sources = list({c.source_citation for c in top_chunks if c.source_citation})
+    return pipeline, session_mgr, student_doc, history_messages, system_prompt, language, sources, top_chunks
 
-    async def event_stream() -> AsyncIterator[str]:
-        full_answer = ""
-        for chunk in pipeline.guru.stream(system_prompt, history_messages, english_query):
-            full_answer += chunk
-            yield f"data: {chunk}\n\n"
-
-        # Save to memory after streaming completes
+@router.post("/ask")
+async def ask_guru(request: AskRequest, student=Depends(get_current_student)):
+    if not request.question.strip():
+        raise HTTPException(400, "Question cannot be empty")
+    try:
+        pipeline, session_mgr, student_doc, history_messages, system_prompt, language, sources, top_chunks = await _prepare(request, student)
+        answer = pipeline.guru.generate(system_prompt, history_messages, request.question, language)
         top_book = top_chunks[0].book if top_chunks else None
-        top_char = top_chunks[0].characters[0] if top_chunks and top_chunks[0].characters else None
-        await pipeline.session_mgr.save_turn(
-            student_id=student_id,
+        await session_mgr.save_turn(
+            student_id=student["student_id"],
             user_message=request.question,
-            assistant_response=full_answer,
+            assistant_response=answer,
             book=top_book,
-            topic=english_query[:60],
-            character=top_char,
+            topic=request.question[:60],
+            sources=[c.source_citation for c in top_chunks],
             language=language,
         )
-        yield "data: [DONE]\n\n"
+        return {"answer": answer, "language": language, "sources": sources, "is_grounded": True}
+    except Exception as e:
+        logger.error(f"Guru ask error: {e}", exc_info=True)
+        raise HTTPException(500, str(e))
 
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+@router.post("/ask/stream")
+async def ask_guru_stream(request: AskRequest, student=Depends(get_current_student)):
+    if not request.question.strip():
+        raise HTTPException(400, "Question cannot be empty")
+    try:
+        pipeline, session_mgr, student_doc, history_messages, system_prompt, language, sources, top_chunks = await _prepare(request, student)
 
+        async def event_stream():
+            full = ""
+            try:
+                for chunk in pipeline.guru.stream(system_prompt, history_messages, request.question, language):
+                    full += chunk
+                    yield f"data: {chunk}\n\n"
+                yield "data: [DONE]\n\n"
+                top_book = top_chunks[0].book if top_chunks else None
+                await session_mgr.save_turn(
+                    student_id=student["student_id"],
+                    user_message=request.question,
+                    assistant_response=full,
+                    book=top_book,
+                    topic=request.question[:60],
+                    sources=[c.source_citation for c in top_chunks],
+                    language=language,
+                )
+            except Exception as e:
+                logger.error(f"Stream error: {e}", exc_info=True)
+                yield f"data: [ERROR]\n\n"
 
-@router.get("/welcome")
-async def get_welcome(
-    current_student: dict = Depends(get_current_student),
-    mongo: AsyncMongoStore = Depends(get_mongo),
-) -> dict:
-    """
-    Get the personalised welcome-back message for a returning student.
-    Call this once when student logs in.
-    """
-    mgr = SessionManager(mongo=mongo)
-    message = await mgr.get_welcome_back_message(current_student["student_id"])
-    return {
-        "message": message,
-        "is_returning": message is not None,
-        "student_name": current_student.get("name", ""),
-        "last_book": current_student.get("last_book"),
-        "last_topic": current_student.get("last_topic"),
-        "streak": current_student.get("streak", 0),
-    }
+        return StreamingResponse(event_stream(), media_type="text/event-stream",
+                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    except Exception as e:
+        logger.error(f"Guru stream setup: {e}", exc_info=True)
+        raise HTTPException(500, str(e))

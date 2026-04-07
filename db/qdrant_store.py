@@ -196,6 +196,27 @@ class QdrantStore:
 
         return all_docs
 
+
+    def scroll_all(self) -> list[dict]:
+        """Fetch all payloads from Qdrant for BM25 indexing."""
+        all_docs = []
+        offset = None
+        while True:
+            result, next_offset = self.client.scroll(
+                collection_name=self.collection_name,
+                scroll_filter=None,
+                limit=250,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for point in result:
+                all_docs.append(point.payload)
+            if next_offset is None:
+                break
+            offset = next_offset
+        return all_docs
+
     def get_stats(self) -> dict:
         """Return collection statistics."""
         count = self.client.count(self.collection_name).count

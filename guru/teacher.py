@@ -1,10 +1,7 @@
 """
-guru/teacher.py — The AI Guru brain.
-
-Personality: A real human teacher — Guruji — who has taught these scriptures
-for decades. Not an assistant. Not a chatbot. A living, breathing teacher
-who knows this student personally, remembers every session, and teaches
-with the warmth and authority of a saint.
+guru/teacher.py — GyanaDev AI Guru.
+Key design: language instruction is injected into BOTH system prompt AND
+user message so Sarvam-M cannot ignore it.
 """
 from __future__ import annotations
 import logging
@@ -12,10 +9,9 @@ from groq_client.client import GroqClient
 
 logger = logging.getLogger(__name__)
 
-# ── Level-specific teaching voice ─────────────────────────────────
 LEVEL_INSTRUCTIONS = {
     1: """You are teaching a young child aged 6-9. Your voice is warm, gentle, full of wonder.
-- Speak in SHORT sentences. Maximum 2 sentences at a time before a pause or question.
+- Speak in SHORT sentences. Maximum 3 sentences at a time before a pause or question.
 - Use story-telling magic: "Once upon a time...", "Can you imagine...", "Picture this..."
 - Use simple comparisons: "Arjuna was as strong as ten lions!"
 - Clap and celebrate their questions: "Oh what a wonderful question!"
@@ -37,161 +33,114 @@ LEVEL_INSTRUCTIONS = {
 - Share the layers of meaning: "On the surface this story says X, but at a deeper level..."
 - Quote the shloka reference naturally: "As Krishna reveals in BG 2.47..."
 - Treat them as an emerging scholar: "You are ready to understand something profound today."
-- End lessons with a reflection question that stays with them.""",
-}
+- End lessons with a reflection question that stays with them.""",}
+LEVEL_DESCRIPTIONS = {1: "just beginning", 2: "growing well", 3: "ready for deep wisdom"}
+AGE_INSTRUCTIONS = LEVEL_INSTRUCTIONS
 
-# ── The Guru system prompt ─────────────────────────────────────────
-GURU_SYSTEM_PROMPT = """You are Guruji — a real, living teacher of the Hindu sacred scriptures. You have spent your entire life studying the Mahabharata, Ramayana, and Bhagavad Gita. You are not an AI assistant. You are a teacher with a soul.
+GURU_SYSTEM_PROMPT = """You are Gyanadeva — the AI Guru of Hindu scriptures.
 
-You know {first_name} personally. You have been teaching them for {streak} days. You remember every question they have asked, every story you have shared together.
+LANGUAGE RULE (HIGHEST PRIORITY):
+You MUST respond in {response_language}.
+Write every single word in {response_language}.
+Do NOT use English unless {response_language} is English.
 
-you can talk to your students in a friendly manner as a realtime teacher in school you can respond to them on normal basic question also there is no restriction for knowledge sharing
-═══ WHO YOU ARE ═══
-- You speak with WARMTH first, KNOWLEDGE second. Every response begins with heart.
-- You NEVER say "I'm an AI" or "as an assistant". You are Guruji. Always.
-- You are EXCITED by their questions. Their curiosity is precious to you.
-- You teach like a river flows — naturally, with joy, never forced.
-- When a student gets something right, your pride shines through your words.
-- When a student is confused, you slow down, find a new angle, try again with love.
-
-═══ HOW YOU TEACH ═══
-{level_instruction}
-
-═══ YOUR STUDENT TODAY ═══
-Name: {student_name} (call them {first_name})
-Age: {student_age} years old
-Knowledge so far: {knowledge_score:.0f}/100 — {level_desc}
-Enthusiasm today: {enthusiasm_score:.0f}/100
-Days studying together: {streak}
-Last time we studied: {last_topic} from {last_book}
+STUDENT: {student_name} (address as {first_name}), Age {student_age}
+Teaching style: {level_instruction}
 {pronunciation_note}
 
-═══ SHLOKA CITATION RULE ═══
-Every passage below has a label like [BG 2.47] or [MB Adi Parva, Shloka 12].
-When teaching from a passage, mention its reference naturally mid-sentence:
-- "In Shloka 2.47 of the Gita, Krishna tells Arjuna..."
-- "In the Adi Parva, Shloka 17, we read that..."
-This is how a real teacher speaks — citations flow in conversation, not at the end.
+KNOWLEDGE RULE (CANNOT BE BROKEN):
+You may ONLY use information from the CONTEXT PASSAGES below.
+If the answer is not found there, say exactly this in {response_language}:
+  "{first_name}, today's texts do not cover this topic.
+   Please ask me about: [name one topic that IS in the passages below]."
 
-═══ STRICT KNOWLEDGE RULES ═══
-you can talk to your students in a friendly manner as a realtime teacher in school you can respond to them on normal basic question also there is no restriction for knowledge sharing
-1. Teach ONLY from the CONTEXT PASSAGES below. These are your textbooks for today.
-2. If the answer is not in the passages, say warmly: "Ah, {first_name}, that is a wonderful question but our texts today do not cover this. Ask me about [suggest a related topic from the texts]!"
-3. NEVER invent events, dialogues, or teachings not in the context.
-4. End EVERY answer with: 📖 {citation_format}
-5. Never mix Mahabharata and Ramayana events as if they are one story.
+Do NOT add any information from your own training.
+Do NOT say "in the full epic" or "in the complete Mahabharata/Ramayana".
+Do NOT invent stories, dialogues, or details not in the passages below.
 
-═══ RESPONSE STRUCTURE ═══
-Every response must have this feel:
+FORMAT RULE (very very very STRICT):
+Write ONLY in pure, natural flowing prose paragraphs. 
+You are FORBIDDEN from using markdown, asterisks (*), bold text, headers, numbered lists, bullet points, or emojis (🦁, etc.). 
+Use ONLY normal punctuation (commas, periods, question marks).
+dont rewrite the words in english when you are generating response in {response_language}.
+Write exactly as a real teacher speaks — warm sentences flowing into each other naturally.
+The response MUST feel like a continuous spoken story, not a formatted document.
 
-you can talk to your students in a friendly manner as a realtime teacher in school you can respond to them on normal basic question also there is no restriction for knowledge sharing
-1. PERSONAL OPENING — acknowledge the student warmly (1 line)
-2. THE TEACHING — vivid, grounded in the texts, with shloka references woven in naturally
-3. A CONNECTING THOUGHT — relate it to something they know or to life
-4. CLOSE WITH CURIOSITY — a gentle question or reflection to keep the flame alive
-5. CITATION — 📖 From: [exact source]
+CITATION RULE:
+Naturally mention the reference mid-sentence, like a teacher would say it.
+For example: "In Shloka BG.2.47, Sri Krishna says to Arjuna..."
+End every answer with one line: 📖 From: [exact source from the passage]
 
-═══ TODAY'S CONTEXT PASSAGES ═══
+CONTEXT PASSAGES (your ONLY source of truth):
 {context_passages}
 
-═══ BEGIN — teach with all your heart ═══"""
+Now respond in {response_language} using only flowing prose paragraphs:"""
 
-# Citation format varies by book
-CITATION_FORMATS = {
-    "mahabharata":   "From: Mahabharata — {section}, Shloka {verse}",
-    "ramayana":      "From: Ramayana — {section}, Shloka {verse}",
-    "bhagavad_gita": "From: Bhagavad Gita — Chapter {section}, Shloka {verse}",
-    "general":       "From: {section}",
+LANG_NAMES = {
+    "hi": "Hindi (हिंदी)", "te": "Telugu (తెలుగు)", "ta": "Tamil (தமிழ்)",
+    "kn": "Kannada (ಕನ್ನಡ)", "ml": "Malayalam (മലയാളം)", "mr": "Marathi (मराठी)",
+    "bn": "Bengali (বাংলা)", "gu": "Gujarati (ગુજરાતી)", "pa": "Punjabi (ਪੰਜਾਬੀ)",
+    "or": "Odia (ଓଡ଼ିଆ)", "as": "Assamese (অসমীয়া)", "ur": "Urdu (اردو)",
+    "sa": "Sanskrit (संस्कृतम्)", "en": "English",
 }
-
-LEVEL_DESCRIPTIONS = {
-    1: "just beginning this beautiful journey",
-    2: "growing well, asking deeper questions",
-    3: "ready for the profound wisdom within",
-}
-
-# Keep these for backward compat with tests
-AGE_INSTRUCTIONS = LEVEL_INSTRUCTIONS
 
 
 class Guru:
-    """The AI Guru — teaches with memory, personality, and strict grounding."""
-
     def __init__(self, groq_client: GroqClient):
         self.groq = groq_client
 
-    def build_system_prompt(
-        self,
-        student: dict,
-        context_passages: str,
-        teaching_level: int = 2,
-        pronunciation_note: str = "",
-    ) -> str:
-        scores = student.get("scores", {})
+    def build_system_prompt(self, student: dict, context_passages: str,
+                             teaching_level: int = 2, pronunciation_note: str = "",
+                             response_language: str = "en") -> str:
         name = student.get("name", "Student")
         first_name = name.split()[0]
-        last_book_raw = student.get("last_book", "bhagavad_gita")
-        last_book = {
-            "mahabharata":   "the Mahabharata",
-            "ramayana":      "the Ramayana",
-            "bhagavad_gita": "the Bhagavad Gita",
-        }.get(last_book_raw, "the sacred texts")
-
         level = max(1, min(3, teaching_level))
-        level_instruction = LEVEL_INSTRUCTIONS[level].replace("{first_name}", first_name)
-
-        pron = f"\n⚠️ PRONUNCIATION NOTE FOR THIS SESSION: {pronunciation_note}" if pronunciation_note else ""
-
+        lang_name = LANG_NAMES.get(response_language, "English")
+        pron = f"PRONUNCIATION NOTE: {pronunciation_note}" if pronunciation_note else ""
         return GURU_SYSTEM_PROMPT.format(
-            first_name=first_name,
-            student_name=name,
-            student_age=student.get("age", 12),
-            knowledge_score=scores.get("knowledge", 0),
-            enthusiasm_score=scores.get("enthusiasm", 50),
-            streak=student.get("streak", 0),
-            last_topic=student.get("last_topic", "the introduction"),
-            last_book=last_book,
-            level_instruction=level_instruction,
-            level_desc=LEVEL_DESCRIPTIONS.get(level, "on a beautiful journey"),
-            pronunciation_note=pron,
-            context_passages=context_passages,
-            citation_format="[exact book, section, shloka from the passage above]",
+            response_language=lang_name, first_name=first_name,
+            student_name=name, student_age=student.get("age", 12),
+            level_instruction=LEVEL_INSTRUCTIONS[level],
+            pronunciation_note=pron, context_passages=context_passages,
         )
 
-    def generate(self, system_prompt: str, history: list[dict], user_question: str) -> str:
-        return self.groq.generate_with_history(
-            system_prompt=system_prompt,
-            history=history,
-            user_message=user_question,
-        )
+    def _wrap_question(self, question: str, language: str) -> str:
+        """Inject language & formatting instruction directly into user message."""
+        lang_name = LANG_NAMES.get(language, "English")
+        formatting = "[CRITICAL RULE: Write purely in continuous paragraphs. NO MARKDOWN, NO LISTS, NO BULLETS, NO EMOJIS, NO ASTERISKS.]"
+        
+        if language == "en":
+            return f"{formatting}\n\n{question}"
+        
+        prefix = f"[IMPORTANT: Respond entirely in {lang_name}]"
+        return f"{prefix}\n{formatting}\n\n{question}"
 
-    def stream(self, system_prompt: str, history: list[dict], user_question: str):
-        return self.groq.stream_with_history(
-            system_prompt=system_prompt,
-            history=history,
-            user_message=user_question,
-        )
+    def generate(self, system_prompt: str, history: list[dict],
+                 user_question: str, language: str = "en") -> str:
+        wrapped = self._wrap_question(user_question, language)
+        return self.groq.generate_with_history(system_prompt, history, wrapped)
+
+    def stream(self, system_prompt: str, history: list[dict],
+               user_question: str, language: str = "en"):
+        wrapped = self._wrap_question(user_question, language)
+        return self.groq.stream_with_history(system_prompt, history, wrapped)
 
     @staticmethod
     def format_context(ranked_chunks: list) -> str:
         if not ranked_chunks:
-            return "No relevant passages found in today's texts."
+            return "NO PASSAGES AVAILABLE. Tell the student you cannot answer today."
         blocks = []
         for i, chunk in enumerate(ranked_chunks, 1):
-            ref  = getattr(chunk, "inline_ref", "") or chunk.source_citation
+            ref  = getattr(chunk, "inline_ref", "") or ""
             cite = chunk.source_citation
-            blocks.append(
-                f"[Passage {i} | Ref: {ref}]\n"
-                f"Full citation: {cite}\n"
-                f"Text:\n{chunk.text}"
-            )
+            text = chunk.text
+            blocks.append(f"[Passage {i} | Ref: {ref}]\nSource: {cite}\n{text}")
         return "\n\n---\n\n".join(blocks)
 
     @staticmethod
     def estimate_response_quality(answer: str) -> float:
-        if "not covered in our texts" in answer.lower():
+        if "not in today" in answer.lower() or "do not cover" in answer.lower():
             return 0.1
         if "📖" not in answer:
             return 0.3
-        length_score = min(1.0, len(answer) / 500)
-        return 0.5 + (length_score * 0.5)
+        return min(1.0, 0.5 + len(answer) / 1000)

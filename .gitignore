@@ -65,3 +65,7 @@ Thumbs.db
 data/*.json
 data/*.csv
 !data/.keep
+data/checkpoints/*
+scripts/reset_and_reingest.py
+scripts/reingest_only.py
+

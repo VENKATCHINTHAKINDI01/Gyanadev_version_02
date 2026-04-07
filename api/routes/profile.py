@@ -15,7 +15,7 @@ from auth.routes import get_current_student
 from db.mongo_store import AsyncMongoStore
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+router = APIRouter(prefix="/api/v1/student", tags=["student"])
 
 _mongo: AsyncMongoStore | None = None
 
